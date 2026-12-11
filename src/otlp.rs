@@ -128,13 +128,19 @@ impl<'a> Decoder<'a> {
     /// Without one it is `[kernel]` when every sampled stack is kernel code,
     /// as for kernel threads, which have no executable; otherwise `[unknown]`.
     fn process_label(&self, rp: &'a profiles::ResourceProfiles, locations: &[Frame]) -> &'a str {
+        // Exporters may intern resource attribute keys and string values in
+        // the dictionary's string table (key_strindex, string_value_strindex).
         let executable = rp
             .resource
             .iter()
             .flat_map(|r| &r.attributes)
-            .find(|kv| kv.key == "process.executable.name")
+            .find(|kv| {
+                kv.key == "process.executable.name"
+                    || self.dict.str(kv.key_strindex) == Some("process.executable.name")
+            })
             .and_then(|kv| match kv.value.as_ref()?.value.as_ref()? {
                 common::any_value::Value::StringValue(s) if !s.is_empty() => Some(s.as_str()),
+                common::any_value::Value::StringValueStrindex(idx) => self.dict.str(*idx),
                 _ => None,
             });
         if let Some(name) = executable {
@@ -546,13 +552,17 @@ mod tests {
                 ..Default::default()
             }
         };
-        let req = ExportProfilesServiceRequest {
+        decode_request(&ExportProfilesServiceRequest {
             dictionary: Some(dict),
             resource_profiles: processes.iter().map(resource).collect(),
-        };
+        })
+    }
+
+    /// Decode `req` and return each emitted stack as frame names plus weight.
+    fn decode_request(req: &ExportProfilesServiceRequest) -> (Vec<(Vec<String>, i64)>, u64) {
         let tmp = tempfile::tempdir().unwrap();
         let store = SymbolStore::open(tmp.path()).unwrap();
-        let batch = Decoder::decode(&req, &store, &KnownMappings::default()).unwrap();
+        let batch = Decoder::decode(req, &store, &KnownMappings::default()).unwrap();
         let stacks = batch
             .stacks
             .iter()
@@ -613,6 +623,45 @@ mod tests {
     fn processes_without_an_executable_name_are_unknown() {
         let (stacks, _) = decode_processes(&[(None, &[(1, 1, 1)])]);
         assert_eq!(stacks, [stack(&["[unknown]", "t", "a"], 1)]);
+    }
+
+    #[test]
+    fn executable_names_interned_in_the_string_table_are_resolved() {
+        // pdata sends resource attributes as string table references.
+        let mut dict = two_stack_dictionary();
+        dict.string_table
+            .extend(["process.executable.name".into(), "app".into()]);
+        let key = dict.string_table.len() as i32 - 2;
+        let req = ExportProfilesServiceRequest {
+            dictionary: Some(dict),
+            resource_profiles: vec![profiles::ResourceProfiles {
+                resource: Some(Resource {
+                    attributes: vec![common::KeyValue {
+                        key_strindex: key,
+                        value: Some(AnyValue {
+                            value: Some(any_value::Value::StringValueStrindex(key + 1)),
+                        }),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }),
+                scope_profiles: vec![profiles::ScopeProfiles {
+                    profiles: vec![profiles::Profile {
+                        samples: vec![profiles::Sample {
+                            stack_index: 1,
+                            values: vec![1],
+                            attribute_indices: vec![1],
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+        };
+        let (stacks, _) = decode_request(&req);
+        assert_eq!(stacks, [stack(&["app", "t", "a"], 1)]);
     }
 
     #[test]
